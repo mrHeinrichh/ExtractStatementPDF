@@ -3,6 +3,8 @@ using ExtractStatementPDF.Consolidation;
 using ExtractStatementPDF.RxOffice;
 using System.Reactive.Linq;
 using ExtractStatementPDF.SOA;
+using ExtractStatementPDF.Sql;
+using System.Diagnostics;
 
 namespace ExtractStatementPDF
 {
@@ -13,6 +15,8 @@ namespace ExtractStatementPDF
         private RxOfficeStatement? rxOfficeStatement;
 
         private IDisposable? subscription;
+
+        private SqlQueryForm? sqlQueryForm;
 
         public Form1()
         {
@@ -212,6 +216,103 @@ namespace ExtractStatementPDF
             catch (Exception ex)
             {
                 txtUpdate.AppendText(Environment.NewLine + $"Renaming aborted due to error: {ex.Message}");
+            }
+        }
+
+        private async void button8_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                var path = Path.Combine(AppContext.BaseDirectory, "Tools", "SOA-Extractor.exe");
+
+                if (!File.Exists(path))
+                {
+                    path = SelectFile("SOA Extractor (SOA-Extractor.exe)|SOA-Extractor.exe|Programs (*.exe)|*.exe");
+                    if (string.IsNullOrEmpty(path)) return;
+                }
+
+                // The extractor drives Accounting.exe and shows its own console and dialogs,
+                // so it runs in its own window; this form only reports when it starts/ends.
+                using var process = Process.Start(new ProcessStartInfo(path)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = Path.GetDirectoryName(path)!,
+                });
+
+                if (process == null)
+                {
+                    txtUpdate.AppendText(Environment.NewLine + "SOA Extractor did not start.");
+                    return;
+                }
+
+                button8.Enabled = false;
+                txtUpdate.AppendText(Environment.NewLine + $"SOA Extractor started ({path}).");
+
+                await process.WaitForExitAsync();
+
+                txtUpdate.AppendText(Environment.NewLine + $"SOA Extractor finished (exit code {process.ExitCode}).");
+            }
+            catch (Exception ex)
+            {
+                txtUpdate.AppendText(Environment.NewLine + $"SOA Extractor could not run: {ex.Message}");
+            }
+            finally
+            {
+                button8.Enabled = true;
+            }
+        }
+
+        private void button9_Click(object sender, EventArgs e)
+        {
+            if (sqlQueryForm == null || sqlQueryForm.IsDisposed)
+            {
+                sqlQueryForm = new SqlQueryForm();
+                sqlQueryForm.Show();
+            }
+            else
+            {
+                if (sqlQueryForm.WindowState == FormWindowState.Minimized) sqlQueryForm.WindowState = FormWindowState.Normal;
+                sqlQueryForm.Activate();
+            }
+        }
+
+        private async void button10_Click(object sender, EventArgs e)
+        {
+            using var dialog = new OrdersCsvForm();
+            if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Session == null) return;
+
+            var session = dialog.Session;
+            var database = dialog.Database;
+            var (from, to) = (dialog.From, dialog.To);
+
+            var wholeMonth = from.Day == 1 && to == from.AddMonths(1).AddDays(-1);
+            using var saveDialog = new SaveFileDialog
+            {
+                Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*",
+                FileName = wholeMonth ? $"Orders_{from:yyyy-MM}.csv" : $"Orders_{from:yyyy-MM-dd}_to_{to:yyyy-MM-dd}.csv",
+                AddExtension = true,
+            };
+
+            if (saveDialog.ShowDialog(this) != DialogResult.OK) return;
+
+            var path = saveDialog.FileName;
+            button10.Enabled = false;
+            txtUpdate.AppendText(Environment.NewLine + $"Downloading orders {from:yyyy-MM-dd} to {to:yyyy-MM-dd} from {session.DescribeTarget()} ({database})...");
+
+            try
+            {
+                var rows = await Task.Run(() => OrdersCsvExport.Download(session, database, from, to, path));
+                txtUpdate.AppendText(Environment.NewLine + $"Saved {rows:N0} order line(s) to {path}.");
+            }
+            catch (Exception ex)
+            {
+                txtUpdate.AppendText(Environment.NewLine + $"Orders download failed: {ex.Message}");
+                MessageBox.Show(this, $"Orders download failed:{Environment.NewLine}{ex.Message}{Environment.NewLine}{Environment.NewLine}{session.ConnectionHint()}",
+                    "Download Orders CSV", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                button10.Enabled = true;
             }
         }
 
