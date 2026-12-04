@@ -151,9 +151,22 @@ namespace ExtractStatementPDF.Consolidation
                     var matches = MatchFiles(arCopies, csvs);
                     var statements = new List<ConsolidatedStatement>();
                     var archived = 0;
+                    var skipped = 0;
 
                     foreach (var match in matches)
                     {
+                        // Names without the Customer_MMyyyy shape (not renamed yet, or "(1)"
+                        // download copies) all get an empty key and would be merged into one
+                        // nameless, monthless statement: leave them for renaming instead.
+                        if (match.Name.Length == 0)
+                        {
+                            var names = match.ArFiles.Concat(match.CsvFiles).Select(t => t.Name).ToList();
+                            skipped += names.Count;
+                            subject.OnNext(new ProgressUpdate(
+                                $"SKIPPED {names.Count} file(s) not named Customer_MMyyyy (left in {Subdirectories.Matched}; rename them first): {string.Join(", ", names)}"));
+                            continue;
+                        }
+
                         var statement = Reconciliate(match);
 
                         if (statement.IsValid())
@@ -176,7 +189,7 @@ namespace ExtractStatementPDF.Consolidation
                     if (statements.Count == 0)
                     {
                         subject.OnNext(new ProgressUpdate(
-                            $"No statement passed ({archived} moved to {Subdirectories.Archived}); SOA Results and Accounting Issues were not updated."));
+                            $"No statement was audited ({archived} moved to {Subdirectories.Archived}, {skipped} file(s) skipped); SOA Results and Accounting Issues were not updated."));
                         subject.OnCompleted();
                         return;
                     }
@@ -203,7 +216,7 @@ namespace ExtractStatementPDF.Consolidation
                     }
 
                     subject.OnNext(new ProgressUpdate(
-                        $"Audited {statements.Count} statement(s), archived {archived}; updated SOA Results and Accounting Issues."));
+                        $"Audited {statements.Count} statement(s), archived {archived}, skipped {skipped} file(s); updated SOA Results and Accounting Issues."));
                     subject.OnCompleted();
                 }
                 catch (Exception ex)

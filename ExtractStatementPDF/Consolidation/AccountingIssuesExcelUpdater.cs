@@ -150,7 +150,7 @@ namespace ExtractStatementPDF.Consolidation
             {
                 var customer = ws.Cells[row, 1].Text.Trim();
                 var reference = ws.Cells[row, 3].Text.Trim();
-                var issueType = ws.Cells[row, 4].Text.Trim();
+                var issueType = ws.Cells[row, 11].Text.Trim();   // "Issue Type", as BuildKey uses
 
                 if (customer.Length == 0 || reference.Length == 0 || issueType.Length == 0)
                 {
@@ -190,8 +190,17 @@ namespace ExtractStatementPDF.Consolidation
 
         private static string ResolveWorkbookPath(IEnumerable<ConsolidatedStatement> statements)
         {
-            var statement = statements.First();
-            var filename = $"{WorkbookFileName}-{statement.Month}.xlsx";
+            // An audit covers one month folder: use the month most statements carry, so a
+            // file without a month in its name cannot send the batch to another workbook.
+            var month = statements
+                .Select(t => t.Month)
+                .Where(t => !string.IsNullOrEmpty(t))
+                .GroupBy(t => t)
+                .OrderByDescending(t => t.Count())
+                .Select(t => t.Key)
+                .FirstOrDefault();
+
+            var filename = month == null ? $"{WorkbookFileName}.xlsx" : $"{WorkbookFileName}-{month}.xlsx";
 
             var workbookPath = Path.Combine(WorkbookDirectory, filename);
             return workbookPath;
