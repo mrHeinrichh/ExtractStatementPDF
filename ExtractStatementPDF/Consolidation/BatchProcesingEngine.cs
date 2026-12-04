@@ -101,21 +101,25 @@ namespace ExtractStatementPDF.Consolidation
 
         public IObservable<ProgressUpdate> Process(string directory)
         {
-            var subject = new Subject<ProgressUpdate>();
+            // Replay: work starts before the caller subscribes, so a run that finishes
+            // quickly (e.g. nothing to audit) must still deliver its messages.
+            var subject = new ReplaySubject<ProgressUpdate>();
 
             Task.Run(() =>
             {
                 try
                 {
                     var directoryInfo = new DirectoryInfo(directory);
-
-                    var archivedDirectory = EnsureDirectoryExists(directoryInfo.FullName, Subdirectories.Archived);
-                    var processedDirectory = EnsureDirectoryExists(directoryInfo.FullName, Subdirectories.Processed);
+                    var matchedDirectory = new DirectoryInfo(Path.Combine(directoryInfo.FullName, Subdirectories.Matched));
 
                     var arCopies = new List<FileInfo>();
                     var csvs = new List<FileInfo>();
 
-                    foreach (var file in directoryInfo.GetFiles($"{Subdirectories.Matched}/*", SearchOption.AllDirectories))
+                    var matchedFiles = matchedDirectory.Exists
+                        ? matchedDirectory.GetFiles("*", SearchOption.AllDirectories)
+                        : [];
+
+                    foreach (var file in matchedFiles)
                     {
                         switch (file.Extension.ToLowerInvariant())
                         {
@@ -130,8 +134,23 @@ namespace ExtractStatementPDF.Consolidation
                         }
                     }
 
+                    // Nothing to audit (e.g. Verify Matches not run yet, or a stage folder
+                    // was chosen instead of the month folder): say so instead of failing.
+                    if (arCopies.Count == 0 && csvs.Count == 0)
+                    {
+                        subject.OnNext(new ProgressUpdate(
+                            $"Nothing to audit: no AR or CSV files in {matchedDirectory.FullName}. " +
+                            $"Choose the month folder (e.g. \"06-June 2026\") and run Verify AR Data and Verify Matches first."));
+                        subject.OnCompleted();
+                        return;
+                    }
+
+                    var archivedDirectory = EnsureDirectoryExists(directoryInfo.FullName, Subdirectories.Archived);
+                    var processedDirectory = EnsureDirectoryExists(directoryInfo.FullName, Subdirectories.Processed);
+
                     var matches = MatchFiles(arCopies, csvs);
                     var statements = new List<ConsolidatedStatement>();
+                    var archived = 0;
 
                     foreach (var match in matches)
                     {
@@ -141,38 +160,78 @@ namespace ExtractStatementPDF.Consolidation
                         {
                             statements.Add(statement);
                             MoveFilesTo(match.CsvFiles, match.ArFiles, processedDirectory);
+                            subject.OnNext(new ProgressUpdate($"OK {match.Name}{MissingSide(match)}"));
                         }
                         else
                         {
+                            archived++;
                             MoveFilesTo(match.CsvFiles, match.ArFiles, archivedDirectory);
-                        }
 
-                        subject.OnNext(new ProgressUpdate(match.Name));
+                            var manualOrders = statement.ARStatement.Orders.Count(t => Regex.IsMatch(t.Reference, "[A-Za-z]"));
+                            subject.OnNext(new ProgressUpdate(
+                                $"ARCHIVED {match.Name} ({manualOrders} manual orders in the AR statement, at most 1 allowed){MissingSide(match)}"));
+                        }
+                    }
+
+                    if (statements.Count == 0)
+                    {
+                        subject.OnNext(new ProgressUpdate(
+                            $"No statement passed ({archived} moved to {Subdirectories.Archived}); SOA Results and Accounting Issues were not updated."));
+                        subject.OnCompleted();
+                        return;
                     }
 
                     foreach (var statement in statements)
                     {
                         var bytes = _excelGenerator.GenerateExcel(statement);
                         var filename = Path.GetFileNameWithoutExtension(statement.Filename) + ".xlsx";
-                        using var filestream = new FileStream($"{directory}/{filename}", FileMode.CreateNew, FileAccess.Write);
+
+                        // An earlier audit's result is kept; the new one gets " (2)", " (3)", ...
+                        var path = UniquePath(directory, filename);
+                        using var filestream = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
                         filestream.Write(bytes);
+
+                        if (Path.GetFileName(path) != filename)
+                        {
+                            subject.OnNext(new ProgressUpdate($"{filename} already exists; saved this audit as {Path.GetFileName(path)}"));
+                        }
                     }
 
-                    Update(statements);
+                    if (Update(statements))
+                    {
+                        subject.OnNext(new ProgressUpdate($"Created {ExcelUpdater.DefaultWorkbookPath} (it did not exist yet)."));
+                    }
 
+                    subject.OnNext(new ProgressUpdate(
+                        $"Audited {statements.Count} statement(s), archived {archived}; updated SOA Results and Accounting Issues."));
                     subject.OnCompleted();
                 }
                 catch (Exception ex)
                 {
                     subject.OnError(ex);
                 }
-                finally
-                {
-                    subject.Dispose();
-                }
             });
 
             return subject;
+        }
+
+        private static string MissingSide(FileMatchResult match)
+        {
+            if (!match.CsvFiles.Any()) return " (no RxOffice CSV)";
+            if (!match.ArFiles.Any()) return " (no AR file)";
+            return "";
+        }
+
+        private static string UniquePath(string directory, string filename)
+        {
+            var path = Path.Combine(directory, filename);
+
+            for (var i = 2; File.Exists(path); i++)
+            {
+                path = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(filename)} ({i}){Path.GetExtension(filename)}");
+            }
+
+            return path;
         }
 
         private static string EnsureDirectoryExists(string rootDirectory, string subdirectory)
@@ -202,13 +261,16 @@ namespace ExtractStatementPDF.Consolidation
             file.MoveTo(dest, overwrite: true);
         }
 
-        private static void Update(List<ConsolidatedStatement> s)
+        // Returns true when the SOA Results workbook had to be created.
+        private static bool Update(List<ConsolidatedStatement> s)
         {
             var excel = new ExcelUpdater();
             var accountingIssues = new AccountingIssuesExcelUpdater();
 
-            excel.Update(s);
+            var created = excel.Update(s);
             accountingIssues.Update(s);
+
+            return created;
         }
 
         private static IEnumerable<FileMatchResult> MatchFiles(List<FileInfo> arCopies, List<FileInfo> csvs)

@@ -21,6 +21,9 @@ namespace ExtractStatementPDF.Consolidation
 
         public void Update(IEnumerable<ConsolidatedStatement> statements)
         {
+            // The workbook is chosen by the first statement's month: nothing to do without one.
+            if (!statements.Any()) return;
+
             var workbookPath = ResolveWorkbookPath(statements);
 
             var lastRow = 0;
